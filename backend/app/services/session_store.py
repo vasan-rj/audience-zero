@@ -15,7 +15,14 @@ from pathlib import Path
 
 import aiosqlite
 
-from ..contracts import AnalysisRun, EpisodeMeta, PersonaConfig, Project, Version
+from ..contracts import (
+    AnalysisRun,
+    EpisodeMeta,
+    FeedbackNote,
+    PersonaConfig, Project,
+    TuningDirective,
+    Version,
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -38,9 +45,16 @@ CREATE TABLE IF NOT EXISTS shares (
 CREATE TABLE IF NOT EXISTS actuals (
     episode_id TEXT PRIMARY KEY, data TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS custom_personas (
-    id TEXT PRIMARY KEY, name TEXT, created_at TEXT, data TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS feedback (
+    id TEXT PRIMARY KEY, project_id TEXT, run_id TEXT, variant_id TEXT,
+    applied_in_directive TEXT, created_at TEXT, data TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS directives (
+    id TEXT PRIMARY KEY, project_id TEXT, version INTEGER, status TEXT,
+    created_at TEXT, data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_project ON feedback(project_id);
+CREATE INDEX IF NOT EXISTS idx_directives_project ON directives(project_id);
 CREATE INDEX IF NOT EXISTS idx_episodes_project ON episodes(project_id);
 CREATE INDEX IF NOT EXISTS idx_versions_episode ON versions(episode_id);
 CREATE INDEX IF NOT EXISTS idx_runs_version ON runs(version_id);
@@ -174,6 +188,53 @@ class SessionStore:
     async def get_actual(self, episode_id: str) -> list[float] | None:
         row = await self._one("SELECT data FROM actuals WHERE episode_id=?", (episode_id,))
         return json.loads(row[0]) if row else None
+
+    # --- operator feedback ----------------------------------------------
+    async def save_feedback(self, note: FeedbackNote) -> None:
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "INSERT OR REPLACE INTO feedback"
+                " (id, project_id, run_id, variant_id, applied_in_directive, created_at, data)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (note.id, note.project_id, note.run_id, note.variant_id,
+                 note.applied_in_directive, note.created_at, note.model_dump_json()),
+            )
+            await db.commit()
+
+    async def list_feedback(
+        self, project_id: str, pending_only: bool = False
+    ) -> list[FeedbackNote]:
+        sql = "SELECT data FROM feedback WHERE project_id=?"
+        if pending_only:
+            sql += " AND applied_in_directive IS NULL"
+        sql += " ORDER BY created_at DESC"
+        rows = await self._all(sql, (project_id,))
+        return [FeedbackNote.model_validate_json(r[0]) for r in rows]
+
+    # --- tuning directives ----------------------------------------------
+    async def save_directive(self, d: TuningDirective) -> None:
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "INSERT OR REPLACE INTO directives"
+                " (id, project_id, version, status, created_at, data) VALUES (?,?,?,?,?,?)",
+                (d.id, d.project_id, d.version, d.status, d.created_at, d.model_dump_json()),
+            )
+            await db.commit()
+
+    async def list_directives(self, project_id: str) -> list[TuningDirective]:
+        rows = await self._all(
+            "SELECT data FROM directives WHERE project_id=? ORDER BY version DESC",
+            (project_id,),
+        )
+        return [TuningDirective.model_validate_json(r[0]) for r in rows]
+
+    async def get_active_directive(self, project_id: str) -> TuningDirective | None:
+        row = await self._one(
+            "SELECT data FROM directives WHERE project_id=? AND status='active'"
+            " ORDER BY version DESC LIMIT 1",
+            (project_id,),
+        )
+        return TuningDirective.model_validate_json(row[0]) if row else None
 
     # --- custom personas -----------------------------------------------
     async def save_persona(self, p: PersonaConfig) -> None:

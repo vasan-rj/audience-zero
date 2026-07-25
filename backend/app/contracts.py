@@ -213,6 +213,7 @@ class ProducedAudio(BaseModel):
     casting: dict[str, str] = Field(default_factory=dict)
     has_sfx: bool = False
     has_music: bool = True
+    music_preset: str = "warm"   # which AudioKnobs bed produced this clip
 
 
 class AudioClip(BaseModel):
@@ -242,8 +243,79 @@ class RevisionVariant(BaseModel):
     status: Literal["proposed", "accepted", "rejected"] = "proposed"
     notes: str = ""
     rerun_id: str | None = None
+    directive_id: str | None = None   # tuning directive that produced this variant
     disclosure: AudioDisclosure = Field(default_factory=AudioDisclosure)
     created_at: str = Field(default_factory=_now)
+
+
+# --------------------------------------------------------------------------- #
+# Agentic feedback + project tuning (operator feedback -> learned directives)
+# --------------------------------------------------------------------------- #
+
+
+class FeedbackNote(BaseModel):
+    """One operator rejection, in their words. Stored pending until a tuning
+    round consumes it. Recording a note never mutates the variant it describes —
+    learning applies to the NEXT generation, on an explicit Improve trigger."""
+
+    id: str
+    project_id: str
+    run_id: str
+    variant_id: str
+    target: Literal["text", "audio", "both"] = "both"
+    body: str
+    created_at: str = Field(default_factory=_now)
+    applied_in_directive: str | None = None
+
+
+class AudioKnobs(BaseModel):
+    """The tunable audio surface. Before this feature the mixer exposed only
+    music/sfx booleans, so 'the background audio is wrong' had nothing to tune.
+    Bounds are enforced here so an interpreter hallucination cannot render an
+    unplayable mix."""
+
+    music_preset: Literal["warm", "tense", "sparse", "none"] = "warm"
+    music_gain: float = Field(default=1.0, ge=0.0, le=2.0)
+    line_gap_s: float = Field(default=0.15, ge=0.0, le=1.0)
+    sfx_density: Literal["none", "sparse", "rich"] = "sparse"
+    voice_overrides: dict[str, str] = Field(default_factory=dict)
+
+
+class DirectiveEval(BaseModel):
+    """Outcome of the promotion gate — a re-run of the panel, nothing else."""
+
+    probe_run_id: str = ""
+    probe_variant_id: str = ""
+    before_after: "BeforeAfter | None" = None
+    prior_lift_pct: float = 0.0
+    candidate_lift_pct: float = 0.0
+    passed: bool = False
+    note: str = ""
+
+
+class TuningDirective(BaseModel):
+    """A versioned, project-scoped instruction set learned from operator
+    feedback. Base persona YAML and system prompts are never rewritten."""
+
+    id: str
+    project_id: str
+    version: int
+    status: Literal["candidate", "active", "rejected", "superseded"] = "candidate"
+    text_rules: list[str] = Field(default_factory=list)
+    audio: AudioKnobs = Field(default_factory=AudioKnobs)
+    source_feedback_ids: list[str] = Field(default_factory=list)
+    rationale: str = ""
+    eval: DirectiveEval | None = None
+    created_at: str = Field(default_factory=_now)
+
+
+class TuningState(BaseModel):
+    """Progress of a tuning round. Project-scoped, so deliberately NOT on the
+    run-keyed event bus — the UI polls GET /projects/{id}/tuning instead."""
+
+    state: Literal["idle", "interpreting", "probing", "done", "failed"] = "idle"
+    error: str | None = None
+    updated_at: str = Field(default_factory=_now)
 
 
 # --------------------------------------------------------------------------- #
@@ -367,3 +439,6 @@ class PopulationSweep(BaseModel):
 
 # resolve forward reference (RevisionVariant -> BeforeAfter)
 RevisionVariant.model_rebuild()
+# resolve forward reference (DirectiveEval -> BeforeAfter)
+DirectiveEval.model_rebuild()
+TuningDirective.model_rebuild()
